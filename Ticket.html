@@ -393,20 +393,36 @@ let state = {
 };
 
 /* ═══════ API ═══════ */
+/* ตั้งเวลาหมดรอ — กันหน้าหมุนค้างไม่รู้จบเมื่อ Apps Script ไม่ตอบ (GET 25 วิ / POST 90 วิ เผื่ออัปโหลดไฟล์) */
+const API_TIMEOUT_GET = 25000, API_TIMEOUT_POST = 90000;
+async function fetchWithTimeout(url, opts, ms, label) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), ms);
+  const t0 = performance.now();
+  try {
+    const res = await fetch(url, { ...opts, signal: ctrl.signal });
+    return await res.json();
+  } catch (e) {
+    if (e.name === 'AbortError') throw new Error('TIMEOUT: เซิร์ฟเวอร์ตอบช้าเกิน ' + Math.round(ms / 1000) + ' วินาที');
+    throw e;
+  } finally {
+    clearTimeout(timer);
+    const ms2 = Math.round(performance.now() - t0);
+    if (ms2 > 3000) console.info('[API ช้า] ' + label + ' ' + ms2 + ' ms');
+  }
+}
 async function apiGet(action, params = {}) {
   const url = new URL(GAS_URL);
   url.searchParams.set('action', action);
   Object.keys(params).forEach(k => { if (params[k] != null) url.searchParams.set(k, params[k]); });
   url.searchParams.set('_t', Date.now());
-  const res = await fetch(url.toString(), { method: 'GET', cache: 'no-store' });
-  return await res.json();
+  return fetchWithTimeout(url.toString(), { method: 'GET', cache: 'no-store' }, API_TIMEOUT_GET, action);
 }
 async function apiPost(action, data = {}) {
-  const res = await fetch(GAS_URL, {
+  return fetchWithTimeout(GAS_URL, {
     method: 'POST', body: JSON.stringify({ action, ...data }),
     headers: { 'Content-Type': 'text/plain;charset=utf-8' }
-  });
-  return await res.json();
+  }, API_TIMEOUT_POST, action);
 }
 
 /* ═══════ UTIL ═══════ */
@@ -647,6 +663,7 @@ async function loadSites() {
     const r = await apiGet('getSites');
     if (!r.ok) throw new Error(r.error);
     state.sites = r.sites;
+    writeCache('_all', 'sites', r.sites);
     document.getElementById('siteGrid').innerHTML = r.sites.map(s => `
       <button class="site-card" onclick="selectSite('${s.id}')">
         <div class="site-icon">🏭</div>
@@ -654,7 +671,7 @@ async function loadSites() {
         <div style="font-size:10px;color:var(--gray-500);margin-top:2px;">${escapeHtml(s.name)}</div>
       </button>`).join('') || '<div class="empty-state"><div class="title">ยังไม่มี Site — รอ Super Admin สร้าง</div></div>';
   } catch(e) {
-    document.getElementById('siteGrid').innerHTML = '<div class="empty-state"><div class="icon">⚠️</div><div class="title">เชื่อมต่อไม่ได้</div><div style="font-size:12px;">ตรวจสอบ GAS URL / อินเทอร์เน็ต แล้วรีเฟรช</div></div>';
+    document.getElementById('siteGrid').innerHTML = '<div class="empty-state"><div class="icon">⚠️</div><div class="title">เชื่อมต่อไม่ได้</div><div style="font-size:12px;margin-bottom:10px;">' + escapeHtml(String(e.message || e)) + '</div><button class="btn btn-primary btn-sm" onclick="document.getElementById(\'siteGrid\').innerHTML=\'<div class=&quot;loading-page&quot;><span class=&quot;loading&quot;></span> กำลังโหลด...</div>\';loadSites()">🔄 ลองใหม่</button></div>';
   }
 }
 
@@ -736,6 +753,7 @@ async function doSuperLogin() {
 }
 
 function logout(silent) {
+  clearDetailCache(); // ล้างแชทที่จำไว้ในเครื่อง (กันเครื่องใช้ร่วมกัน)
   if (state.pollTimer) clearInterval(state.pollTimer);
   if (state.idleTimer) clearInterval(state.idleTimer);
   clearSession();
@@ -813,6 +831,9 @@ async function enterApp() {
   document.getElementById('siteBadge').textContent = state.user.siteId;
   document.getElementById('appTitle').textContent = 'Ticket System';
   document.getElementById('userInfo').textContent = state.user.position + ' • ' + state.user.siteName;
+  // ระหว่างรอข้อมูลครั้งแรก ขึ้นสถานะแทนหน้าว่าง
+  const mc = document.getElementById('mainContent');
+  if (mc && !mc.querySelector('.tabs')) mc.innerHTML = '<div class="loading-page" style="padding:60px 0;"><span class="loading"></span> กำลังโหลดข้อมูล... <div style="font-size:11px;color:var(--gray-400);margin-top:6px;">ครั้งแรกอาจใช้เวลาสักครู่</div></div>';
   // โหลด master data (มี cache — เปิดไว)
   await loadMasterData(state.user.siteId, {
     onRefresh: () => { if (state.currentTab === 'submit') { const el = document.getElementById('tab-submit'); if (el) el.innerHTML = renderSubmitForm(); setupDraftAutoSave(); } }
@@ -1256,14 +1277,91 @@ function switchTab(tab) {
 }
 
 /* ═══════ TICKET DETAIL + COMMENTS + RATING ═══════ */
+/* ═══ เปิด Ticket เร็ว (v2.4.2) ═══
+   ก. เปิดหน้าต่างทันทีจากข้อมูลในรายการที่โหลดไว้แล้ว
+   ข. ดึงข้อมูลใบนั้น + แชท + ไทม์ไลน์ ในการเรียกเดียว (getTicketDetail)
+   ค. จำแชท/ไทม์ไลน์ไว้ในเครื่อง (40 ใบล่าสุด, ล้างตอนออกจากระบบ) */
+const DETAIL_CACHE_MAX = 40;
+function tidKey(id) { return String(id == null ? '' : id).trim().replace(/^0+(?=\d)/, ''); }
+function detailCacheKey(sid) { return 'tk_det_' + sid; }
+function readDetailCache(sid, id) {
+  try {
+    const all = JSON.parse(localStorage.getItem(detailCacheKey(sid)) || '{}');
+    return all[tidKey(id)] || null;
+  } catch(e) { return null; }
+}
+function writeDetailCache(sid, id, patch) {
+  try {
+    const key = detailCacheKey(sid);
+    const all = JSON.parse(localStorage.getItem(key) || '{}');
+    const k = tidKey(id);
+    all[k] = Object.assign(all[k] || {}, patch, { at: Date.now() });
+    const ks = Object.keys(all);
+    if (ks.length > DETAIL_CACHE_MAX) {
+      ks.sort((a, b) => (all[a].at || 0) - (all[b].at || 0))
+        .slice(0, ks.length - DETAIL_CACHE_MAX).forEach(x => delete all[x]);
+    }
+    localStorage.setItem(key, JSON.stringify(all));
+  } catch(e) {}
+}
+function clearDetailCache() {
+  try { Object.keys(localStorage).filter(k => k.indexOf('tk_det_') === 0).forEach(k => localStorage.removeItem(k)); } catch(e) {}
+}
+/** หา Ticket จากรายการที่โหลดไว้แล้วบนหน้าจอ */
+function findLocalTicket(id) {
+  const k = tidKey(id);
+  const lists = [state.tickets, state.apprPendingCache, state.apprHistoryCache];
+  for (const L of lists) {
+    if (!Array.isArray(L)) continue;
+    const t = L.find(x => x && tidKey(x.ticketId) === k);
+    if (t) return t;
+  }
+  return null;
+}
+/** ผู้ใช้กำลังแก้อะไรในหน้าต่างอยู่หรือไม่ (ถ้าใช่ ห้ามวาดทับ) */
+function ticketModalDirty() {
+  const t = state.currentTicket;
+  if (!t) return false;
+  if (state.pendingStatus !== t.status) return true;
+  const note = document.getElementById('modalAdminNote');
+  if (note && note.value !== (t.adminNote || '')) return true;
+  const asg = document.getElementById('modalAssignee');
+  if (asg && asg.value !== (t.assignedTo || '')) return true;
+  const ci = document.getElementById('commentInput');
+  if (ci && ci.value.trim()) return true;
+  if (cmtImgData || cmtFileData) return true;
+  return false;
+}
+function ticketDataChanged(a, b) {
+  const strip = o => { const c = Object.assign({}, o); delete c._siteId; return JSON.stringify(c); };
+  return strip(a) !== strip(b);
+}
+function showTicketInModal(t, sid) {
+  const prev = state.currentTicket;
+  if (!prev || tidKey(prev.ticketId) !== tidKey(t.ticketId)) {
+    state.currentComments = null; state.currentHistory = null;
+  }
+  state.currentTicket = t;
+  state.currentTicket._siteId = sid;
+  state.pendingStatus = t.status;
+  renderTicketModal();
+  document.getElementById('ticketModal').classList.add('show');
+}
+/** สำรอง: ถ้า Code.gs ยังเป็นตัวเก่า (ไม่มี getTicketDetail) ใช้ 3 การเรียกแบบเดิม */
+async function legacyTicketDetail(sid, ticketId) {
+  const [a, b, c] = await Promise.all([
+    apiGet('getTicket', { siteId: sid, ticketId }),
+    apiGet('getComments', { siteId: sid, ticketId }),
+    apiGet('getStatusHistory', { siteId: sid, ticketId })
+  ]);
+  if (!a.ok) return a;
+  return { ok: true, ticket: a.ticket, comments: b.ok ? b.comments : null, history: c.ok ? c.history : null };
+}
+
 async function openTicketDetail(ticketId, siteId) {
   const sid = siteId || (state.user ? state.user.siteId : null);
   if (!sid) return;
-  const r = await apiGet('getTicket', { siteId: sid, ticketId });
-  if (!r.ok) { toast('ไม่พบ Ticket', '', 'error'); return; }
-  state.currentTicket = r.ticket;
-  state.currentTicket._siteId = sid;
-  state.pendingStatus = r.ticket.status;
+  const reqId = state.detailReq = (state.detailReq || 0) + 1;
   resetCmtAttach(); // ล้างรูป/ไฟล์ที่เลือกค้างจาก ticket ก่อนหน้า
 
   if (state.user && state.user.isAdmin) markTicketRead(ticketId);
@@ -1271,35 +1369,89 @@ async function openTicketDetail(ticketId, siteId) {
     state.updatedTicketIds.delete(ticketId);
     updateUserBadge();
   }
-  renderTicketModal();
-  document.getElementById('ticketModal').classList.add('show');
-  loadComments();
-  loadTimeline();
+
+  // ก + ค: เปิดทันทีจากข้อมูลในเครื่อง
+  const local = findLocalTicket(ticketId);
+  const cached = readDetailCache(sid, ticketId);
+  const base = local || (cached && cached.ticket);
+  if (base) {
+    showTicketInModal(Object.assign({}, base), sid);
+    if (cached && cached.history) renderTimeline(cached.history);
+    if (cached && cached.comments) renderComments(cached.comments);
+  } else {
+    state.currentTicket = null; state.currentComments = null; state.currentHistory = null;
+    document.getElementById('modalTitle').textContent = 'Ticket ' + cjId(ticketId);
+    document.getElementById('modalBody').innerHTML = '<div class="loading-page"><span class="loading"></span> กำลังโหลด...</div>';
+    document.getElementById('modalFooter').innerHTML = '<button class="btn btn-secondary" onclick="closeModal(true)">ปิด</button>';
+    document.getElementById('ticketModal').classList.add('show');
+  }
+
+  // ข: ดึงสดในการเรียกเดียว
+  let r;
+  try {
+    r = await apiGet('getTicketDetail', { siteId: sid, ticketId });
+    if (!r.ok && /Unknown action/.test(r.error || '')) r = await legacyTicketDetail(sid, ticketId);
+  } catch(e) { r = { ok: false, error: e.message }; }
+  if (reqId !== state.detailReq) return; // เปิดใบอื่นไปแล้ว
+
+  const modalOpen = document.getElementById('ticketModal').classList.contains('show');
+  if (!r.ok) {
+    if (!modalOpen) return;
+    if (!base) { closeModal(true); toast('ไม่พบ Ticket', r.error || '', 'error'); return; }
+    const box = document.getElementById('commentThread');
+    if (box && !state.currentComments) box.innerHTML = '<div class="notif-empty">โหลดไม่สำเร็จ — ปิดแล้วเปิดใหม่อีกครั้ง</div>';
+    const tl = document.getElementById('timelineBox');
+    if (tl && !state.currentHistory) tl.innerHTML = '<span style="color:var(--gray-400);font-size:12px;">โหลดไทม์ไลน์ไม่สำเร็จ</span>';
+    return;
+  }
+
+  const patch = { ticket: r.ticket };
+  if (r.comments) patch.comments = r.comments;
+  if (r.history) patch.history = r.history;
+  writeDetailCache(sid, ticketId, patch);
+  if (!modalOpen) return;
+
+  const cur = state.currentTicket;
+  if (!cur) showTicketInModal(r.ticket, sid);
+  else if (ticketDataChanged(cur, r.ticket) && !ticketModalDirty()) showTicketInModal(r.ticket, sid);
+  if (r.history) renderTimeline(r.history);
+  // ไม่วาดแชททับ ถ้ากำลังแก้ข้อความอยู่
+  if (r.comments && !document.querySelector('[id^="editCmt_"]')) renderComments(r.comments);
 }
 
+/** โหลดไทม์ไลน์ใหม่อย่างเดียว */
 async function loadTimeline() {
   const t = state.currentTicket;
-  const box = document.getElementById('timelineBox');
-  if (!box) return;
+  if (!t) return;
   try {
     const r = await apiGet('getStatusHistory', { siteId: t._siteId, ticketId: t.ticketId });
-    const steps = [];
-    steps.push({ icon:'📝', label:'แจ้งปัญหา', at: t.createdAt, by: t.reporterName });
-    if (r.ok && r.history.length) {
-      r.history.forEach(h => {
-        const icon = h.to === 'inProgress' ? '🔧' : h.to === 'resolved' ? '✅' : '⏳';
-        steps.push({ icon, label: statusText(h.to), at: h.at, by: h.by });
-      });
-    }
-    box.innerHTML = steps.map((s, i) => `
-      <div style="display:flex;gap:8px;align-items:flex-start;${i < steps.length-1 ? 'padding-bottom:8px;' : ''}">
-        <span style="font-size:14px;">${s.icon}</span>
-        <div style="flex:1;">
-          <div style="font-size:12px;font-weight:600;">${escapeHtml(s.label)}</div>
-          <div style="font-size:10px;color:var(--gray-500);">${escapeHtml(String(s.at))} ${s.by ? '• ' + escapeHtml(s.by) : ''}</div>
-        </div>
-      </div>`).join('');
-  } catch(e) { box.innerHTML = '<span style="color:var(--gray-400);font-size:12px;">โหลดไทม์ไลน์ไม่สำเร็จ</span>'; }
+    if (!state.currentTicket || tidKey(state.currentTicket.ticketId) !== tidKey(t.ticketId)) return;
+    if (r.ok) { writeDetailCache(t._siteId, t.ticketId, { history: r.history }); renderTimeline(r.history); }
+  } catch(e) {
+    const box = document.getElementById('timelineBox');
+    if (box) box.innerHTML = '<span style="color:var(--gray-400);font-size:12px;">โหลดไทม์ไลน์ไม่สำเร็จ</span>';
+  }
+}
+
+function renderTimeline(history) {
+  const t = state.currentTicket;
+  state.currentHistory = history || [];
+  const box = document.getElementById('timelineBox');
+  if (!box || !t) return;
+  const steps = [];
+  steps.push({ icon:'📝', label:'แจ้งปัญหา', at: t.createdAt, by: t.reporterName });
+  state.currentHistory.forEach(h => {
+    const icon = h.to === 'inProgress' ? '🔧' : h.to === 'resolved' ? '✅' : '⏳';
+    steps.push({ icon, label: statusText(h.to), at: h.at, by: h.by });
+  });
+  box.innerHTML = steps.map((s, i) => `
+    <div style="display:flex;gap:8px;align-items:flex-start;${i < steps.length-1 ? 'padding-bottom:8px;' : ''}">
+      <span style="font-size:14px;">${s.icon}</span>
+      <div style="flex:1;">
+        <div style="font-size:12px;font-weight:600;">${escapeHtml(s.label)}</div>
+        <div style="font-size:10px;color:var(--gray-500);">${escapeHtml(String(s.at))} ${s.by ? '• ' + escapeHtml(s.by) : ''}</div>
+      </div>
+    </div>`).join('');
 }
 
 function renderTicketModal() {
@@ -1399,6 +1551,9 @@ function renderTicketModal() {
   } else {
     document.getElementById('modalFooter').innerHTML = `<button class="btn btn-secondary" onclick="closeModal()">ปิด</button>`;
   }
+  // วาดแชท/ไทม์ไลน์ที่มีอยู่แล้วกลับทันที (ไม่ต้องขึ้นตัวโหลดซ้ำ)
+  if (state.currentHistory) renderTimeline(state.currentHistory);
+  if (state.currentComments) renderComments(state.currentComments);
 }
 
 function setPendingStatus(s) {
@@ -1408,12 +1563,27 @@ function setPendingStatus(s) {
 
 async function loadComments() {
   const t = state.currentTicket;
-  const r = await apiGet('getComments', { siteId: t._siteId, ticketId: t.ticketId });
+  if (!t) return;
+  let r;
+  try { r = await apiGet('getComments', { siteId: t._siteId, ticketId: t.ticketId }); }
+  catch(e) { r = { ok: false, error: e.message }; }
+  if (!state.currentTicket || tidKey(state.currentTicket.ticketId) !== tidKey(t.ticketId)) return;
+  if (!r.ok) {
+    const el = document.getElementById('commentThread');
+    if (el) el.innerHTML = '<div class="notif-empty">โหลดไม่สำเร็จ</div>';
+    return;
+  }
+  writeDetailCache(t._siteId, t.ticketId, { comments: r.comments });
+  renderComments(r.comments);
+}
+
+function renderComments(comments) {
+  const t = state.currentTicket;
+  state.currentComments = comments || [];
   const el = document.getElementById('commentThread');
-  if (!el) return;
+  if (!el || !t) return;
   renderCmtPreview(); // คง preview ไฟล์ที่เลือกไว้ หลัง modal re-render
-  if (!r.ok) { el.innerHTML = '<div class="notif-empty">โหลดไม่สำเร็จ</div>'; return; }
-  state.currentComments = r.comments;
+  const r = { comments: state.currentComments };
   if (!r.comments.length) { el.innerHTML = '<div class="notif-empty">ยังไม่มีข้อความ — เริ่มสนทนาได้เลย</div>'; return; }
   const myName = state.user.isAdmin ? state.user.position : (t.reporterName || state.user.position);
   el.innerHTML = r.comments.map(c => {
@@ -1607,7 +1777,8 @@ function closeModal(force) {
     if (changed && !confirm('มีการเปลี่ยนแปลงที่ยังไม่ได้บันทึก ปิดหรือไม่?')) return;
   }
   document.getElementById('ticketModal').classList.remove('show');
-  state.currentTicket = null;
+  state.currentTicket = null; state.currentComments = null; state.currentHistory = null;
+  state.detailReq = (state.detailReq || 0) + 1; // ยกเลิกการโหลดที่ค้างอยู่
 }
 
 /* ═══════ ADMIN APP ═══════ */
@@ -3213,6 +3384,7 @@ async function loadPendingApprovals() {
     </div>` : '';
   c.innerHTML = pendingHtml + historyHtml;
   state.apprHistoryCache = history;
+  state.apprPendingCache = pending;
   if (history.length) renderApprovalHistory();
 }
 
@@ -3374,12 +3546,11 @@ document.addEventListener('DOMContentLoaded', async () => {
   }
   if (sess && sess.user) {
     state.user = sess.user; state.loginAt = sess.loginAt;
-    // ต้องมีรายชื่อ sites ไว้ให้ dashboard/notif ใช้
-    try { const r = await apiGet('getSites'); if (r.ok) state.sites = r.sites; } catch(e) {}
+    // รายชื่อ sites: ใช้ที่จำไว้ก่อน (ไม่ต้องรอ) — ถ้ายังไม่มี ใช้ site ตัวเองไปก่อน
+    state.sites = readCache('_all', 'sites') || [{ id: state.user.siteId, name: state.user.siteName }];
+    loadSites(); // โหลดสดเบื้องหลังครั้งเดียว (อัปเดต state.sites + หน้าเลือก site เผื่อ logout)
     await enterApp();
     restoreTab(sess.tab);
-    // โหลด site grid เผื่อ logout
-    loadSites();
     return;
   }
   showView('siteSelectView');
